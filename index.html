@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <title>Simulador Físico Realista de Ondas — Satisfactorio</title>
+  <style>
+    html,body{height:100%;margin:0;background:#0b1020;overflow:hidden;font-family:Inter,system-ui,Arial}
+    #info{position:fixed;left:12px;top:12px;z-index:10;color:#dfe9ff;background:rgba(3,6,20,0.4);backdrop-filter:blur(6px);padding:10px;border-radius:8px;font-size:13px}
+    .hint{opacity:0.75;font-size:12px;margin-top:6px}
+    a{color:#9fd0ff}
+  </style>
+</head>
+<body>
+  <div id="info">
+    <strong>Simulador de Ondas 3D — Hiperavanzado</strong>
+    <div class="hint">Mueve/rota con el ratón. Haz clic para generar ondas (ripples). Ajusta parámetros con la interfaz.</div>
+  </div>
+
+  <script src="https://unpkg.com/three@0.152.2/build/three.min.js"></script>
+  <script src="https://unpkg.com/three@0.152.2/examples/js/controls/OrbitControls.js"></script>
+  <script src="https://unpkg.com/three@0.152.2/examples/js/libs/dat.gui.min.js"></script>
+
+  <script>
+  // --- Configuración básica ---
+  const scene = new THREE.Scene();
+  const renderer = new THREE.WebGLRenderer({antialias:true});
+  renderer.setPixelRatio(window.devicePixelRatio);
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.shadowMap.enabled = true;
+  document.body.appendChild(renderer.domElement);
+
+  const camera = new THREE.PerspectiveCamera(45, window.innerWidth/window.innerHeight, 0.1, 2000);
+  camera.position.set(40,30,80);
+
+  const controls = new THREE.OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.1;
+  controls.maxPolarAngle = Math.PI/2.05;
+
+  // --- Luz y ambiente ---
+  const hemi = new THREE.HemisphereLight(0xcfefff, 0x101820, 0.9);
+  scene.add(hemi);
+  const dir = new THREE.DirectionalLight(0xffffff, 1.0);
+  dir.position.set(50,80,20);
+  dir.castShadow = true;
+  dir.shadow.mapSize.set(2048,2048);
+  scene.add(dir);
+
+  // --- Plano del océano ---
+  const SIZE = 200;
+  const SEGMENTS = 200; // ajustable: más = más detalle
+  const geometry = new THREE.PlaneGeometry(SIZE, SIZE, SEGMENTS, SEGMENTS);
+  geometry.rotateX(-Math.PI/2);
+
+  // Guardamos posiciones originales XZ (base)
+  const posAttr = geometry.attributes.position;
+  const vertexCount = posAttr.count;
+  const baseXZ = new Float32Array(vertexCount*2);
+  for(let i=0;i<vertexCount;i++){
+    baseXZ[i*2+0] = posAttr.getX(i);
+    baseXZ[i*2+1] = posAttr.getZ(i);
+  }
+
+  // Color attribute para foam / shading
+  const colors = new Float32Array(vertexCount*3);
+  for(let i=0;i<vertexCount;i++){ colors[i*3]=0.0; colors[i*3+1]=0.2; colors[i*3+2]=0.35; }
+  geometry.setAttribute('color', new THREE.BufferAttribute(colors,3));
+
+  const material = new THREE.MeshPhysicalMaterial({
+    vertexColors: true,
+    metalness: 0.02,
+    roughness: 0.25,
+    transmission: 0.2,
+    thickness: 0.5,
+    clearcoat: 0.2,
+    clearcoatRoughness: 0.1,
+    reflectivity: 0.6,
+    envMapIntensity: 0.8,
+    side: THREE.DoubleSide
+  });
+
+  const ocean = new THREE.Mesh(geometry, material);
+  ocean.receiveShadow = true;
+  ocean.castShadow = false;
+  scene.add(ocean);
+
+  // Suelo sutil bajo el agua (para contraste)
+  const floorMat = new THREE.MeshStandardMaterial({color:0x071021, roughness:1.0});
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(600,600,1,1), floorMat);
+  floor.rotation.x = -Math.PI/2; floor.position.y = -15; scene.add(floor);
+
+  // Parámetros de ondas (se pueden ajustar con GUI)
+  const params = {
+    globalScale: 1.0,
+    choppiness: 1.0,
+    foamThreshold: 0.35,
+    foamIntensity: 1.0,
+    rippleDecay: 1.6,
+    baseHeight: 0.0,
+    paused: false
+  };
+
+  // Definimos un conjunto de ondas de Gerstner
+  const waves = [
+    {amplitude:1.4, wavelength:22, speed:1.0, dir:new THREE.Vector2(1.0,0.3)},
+    {amplitude:0.6, wavelength:9, speed:1.8, dir:new THREE.Vector2(0.3,1.0)},
+    {amplitude:0.35, wavelength:4.2, speed:2.7, dir:new THREE.Vector2(-0.6,0.8)},
+    {amplitude:0.18, wavelength:2.2, speed:3.2, dir:new THREE.Vector2(0.7,-0.4)},
+  ];
+
+  // Normalizar direcciones
+  waves.forEach(w=>{ w.dir.normalize(); });
+
+  // Ripples (triggered por clicks)
+  const ripples = []; // {pos:Vector2, t0:time, amp, decay}
+  const MAX_RIPPLES = 12;
+
+  // Raycaster para clicks
+  const ray = new THREE.Raycaster();
+  const mouse = new THREE.Vector2();
+
+  function onPointer(e){
+    const rect = renderer.domElement.getBoundingClientRect();
+    mouse.x = ((e.clientX - rect.left)/rect.width)*2 - 1;
+    mouse.y = -((e.clientY - rect.top)/rect.height)*2 + 1;
+    ray.setFromCamera(mouse, camera);
+    const hits = ray.intersectObject(ocean);
+    if(hits.length>0){
+      const p = hits[0].point;
+      ripples.unshift({pos:new THREE.Vector2(p.x,p.z), t0:time, amp: 1.6 * params.globalScale, decay: params.rippleDecay});
+      if(ripples.length>MAX_RIPPLES) ripples.pop();
+    }
+  }
+  window.addEventListener('pointerdown', onPointer);
+
+  // Función de altura combinando Gerstner + ripples
+  function heightAt(x,z, t){
+    let y = params.baseHeight;
+    // Gerstner-like sin waves
+    for(let i=0;i<waves.length;i++){
+      const w = waves[i];
+      const k = 2*Math.PI / w.wavelength;
+      const d = w.dir.x * x + w.dir.y * z;
+      y += (w.amplitude * params.globalScale) * Math.sin(k * d + w.speed * t);
+    }
+    // Ripples (radiales)
+    for(let i=0;i<ripples.length;i++){
+      const r = ripples[i];
+      const dt = t - r.t0;
+      if(dt < 0) continue;
+      const dx = x - r.pos.x; const dz = z - r.pos.y;
+      const dist = Math.sqrt(dx*dx + dz*dz);
+      const wavelength = 1.2 + 0.6 * Math.max(0.0, 1.0 - dist/25.0);
+      const k = 2*Math.PI / wavelength;
+      const speed = 5.0;
+      const attenuation = 1.0/(1.0 + dist*4.0);
+      const wave = Math.sin(k*dist - speed*dt) * r.amp * attenuation * Math.exp(-dt * r.decay);
+      y += wave;
+    }
+    return y;
+  }
+
+  // Para estimar la pendiente (steepness) y foam, usamos diferencias centradas
+  function slopeAt(x,z,t,eps=0.3){
+    const h1 = heightAt(x+eps,z,t);
+    const h2 = heightAt(x-eps,z,t);
+    const h3 = heightAt(x,z+eps,t);
+    const h4 = heightAt(x,z-eps,t);
+    const dhdx = (h1-h2)/(2*eps);
+    const dhdz = (h3-h4)/(2*eps);
+    return Math.sqrt(dhdx*dhdx + dhdz*dhdz);
+  }
+
+  // Animación: actualizamos la malla (posición y colores) cada frame
+  let time = 0.0;
+  const positions = geometry.attributes.position.array;
+  const colorAttr = geometry.attributes.color.array;
+
+  function updateMesh(dt){
+    time += dt;
+    // Actualizar vértices
+    for(let i=0;i<vertexCount;i++){
+      const ix = i*3;
+      const x = baseXZ[i*2+0];
+      const z = baseXZ[i*2+1];
+      const y = heightAt(x,z,time);
+      positions[ix+1] = y;
+      // foam factor por pendiente y por altura
+      const steep = slopeAt(x,z,time,0.9);
+      const foam = Math.max(0.0, Math.min(1.0, (steep - params.foamThreshold) * params.foamIntensity * 3.0 + (y>0.75?0.6*(y-0.75):0.0)));
+      // mezcla color base -> foam color
+      const baseR = 0.02, baseG = 0.18, baseB = 0.33;
+      const foamR = 0.9, foamG = 0.95, foamB = 1.0;
+      colorAttr[ix+0] = THREE.MathUtils.lerp(baseR, foamR, foam);
+      colorAttr[ix+1] = THREE.MathUtils.lerp(baseG, foamG, foam);
+      colorAttr[ix+2] = THREE.MathUtils.lerp(baseB, foamB, foam);
+    }
+    geometry.attributes.position.needsUpdate = true;
+    geometry.attributes.color.needsUpdate = true;
+    geometry.computeVertexNormals();
+
+    // Envejecer los ripples (quitar los que son muy viejos)
+    while(ripples.length && (time - ripples[ripples.length-1].t0) > 8) ripples.pop();
+  }
+
+  // GUI para controlar parámetros y ondas
+  const gui = new dat.GUI({width:320});
+  gui.add(params, 'globalScale', 0.1, 4.0, 0.01).name('Escala global');
+  gui.add(params, 'choppiness', 0.0, 3.0, 0.01).name('Choppiness (UI)');
+  gui.add(params, 'foamThreshold', 0.0, 1.0, 0.01).name('Umbral espuma');
+  gui.add(params, 'foamIntensity', 0.0, 3.0, 0.01).name('Intensidad espuma');
+  gui.add(params, 'rippleDecay', 0.1, 5.0, 0.01).name('Decaimiento ripples');
+  gui.add(params, 'paused').name('Pausar');
+  const wavesFolder = gui.addFolder('Ondas principales');
+  waves.forEach((w,i)=>{
+    const f = wavesFolder.addFolder('Onda ' + (i+1));
+    f.add(w,'amplitude',0.0,4.0,0.01).name('Amplitud');
+    f.add(w,'wavelength',1.0,60.0,0.1).name('Longitud');
+    f.add(w,'speed',0.0,5.0,0.01).name('Velocidad');
+    f.add(w.dir,'x',-1,1,0.01).name('Dir X');
+    f.add(w.dir,'y',-1,1,0.01).name('Dir Z');
+  });
+  wavesFolder.open();
+
+  // Indicador de rendimiento simple
+  const statsDom = document.createElement('div');
+  statsDom.style.position='fixed'; statsDom.style.right='12px'; statsDom.style.top='12px'; statsDom.style.zIndex=10; statsDom.style.color='#9fbff6'; statsDom.style.fontSize='13px'; document.body.appendChild(statsDom);
+
+  // Resize
+  window.addEventListener('resize', ()=>{ camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); });
+
+  // Loop principal
+  let last = performance.now();
+  function animate(){
+    const now = performance.now();
+    let dt = (now - last) / 1000; if(dt>0.05) dt = 0.05; last = now;
+    if(!params.paused) updateMesh(dt);
+    controls.update();
+    renderer.render(scene, camera);
+    statsDom.innerText = `Vertices: ${vertexCount} — Ripples: ${ripples.length} — t: ${time.toFixed(2)}s`;
+    requestAnimationFrame(animate);
+  }
+  animate();
+
+  // Atajos del teclado
+  window.addEventListener('keydown', (e)=>{
+    if(e.key === ' ') params.paused = !params.paused;
+  });
+
+  // Consejos para mejora: si quieres más realismo (reflexiones/FFT/foam avanzado)
+  // puedo transformar el núcleo en shaders GPU (heightfield + normales con FFT) para efectos aún más físicos y a mayor rendimiento.
+
+  </script>
+</body>
+</html>
